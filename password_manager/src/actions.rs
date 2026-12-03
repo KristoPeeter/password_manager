@@ -135,6 +135,8 @@ fn start_log_session(log: &Logger, session: &Session) -> Result<LogCheck, Storag
         vault.mark_log_sealed();
         if let Err(e) = storage::save(session, &vault) {
             log_storage_failure(log, Some(session.user()), &e);
+            // the login fails, so the user isn't logged in: their seal must stop following the log
+            log.end_session();
             return Err(e);
         }
     }
@@ -772,6 +774,30 @@ mod tests {
                 failed_attempts_since_last_session: 3
             }
         );
+    }
+
+    // a first login whose vault can't be marked as sealed fails, and the seal stops following the log: alice isn't logged in, so later events must not move her seal
+    #[cfg(unix)]
+    #[test]
+    fn failed_first_login_stops_sealing() {
+        let (_dir, data) = data_dir();
+        let log = Logger::open(&data, clock);
+        // a user whose vault has never been sealed, as before the log existed
+        drop(storage_create(&data, &user("alice"), PW, KdfParams::TEST).unwrap());
+        // creates attempts.lock, which can't be created once the folder is read-only
+        login_error(&data, &log, "alice", "wrong one", NOW);
+        let folder = data.user_dir(&user("alice"));
+        set_mode(&folder, 0o500);
+
+        let error = login_error(&data, &log, "alice", PW, NOW);
+
+        set_mode(&folder, 0o700);
+        assert!(
+            matches!(error, LoginError::Storage(StorageError::Io(_))),
+            "{error:?}"
+        );
+        log.log(None, Event::AppStart);
+        assert!(!data.user_file(&user("alice"), UserFile::Seal).exists());
     }
 
     // a second session for the same user is refused and logged, not counted as a failure

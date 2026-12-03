@@ -233,6 +233,9 @@ struct SealFile {
 
 type LinePoint = (u64, [u8; 32]);
 
+// a log line, its hash, and whether its file may start after seq 1
+type LogLine = (Vec<u8>, [u8; 32], bool);
+
 // a seal whose mac verified; nothing in it has been compared with the log yet
 struct AuthenticSeal {
     seq: u64,
@@ -632,24 +635,18 @@ fn read_chain_from(
     dir: &DataDir,
     trusted_from: Option<LinePoint>,
 ) -> Result<(Vec<Entry>, bool), TamperProblem> {
-    // each line with its hash, and whether its file may start after seq 1
-    let mut lines: Vec<(Vec<u8>, [u8; 32], bool)> = Vec::new();
     // only events.log.1 may start after seq 1: its predecessors rotated away. events.log starts late only after a rotation, so without a rotated file it must begin at the very first line, or the front was cut off
-    for (path, may_start_late) in [(dir.rotated_log_file(), true), (dir.log_file(), false)] {
-        let Some(bytes) = read_log(&path)? else {
-            continue;
-        };
-        let Some(body) = bytes.strip_suffix(b"\n") else {
-            // empty is fine; anything else must end with a complete line
-            if bytes.is_empty() {
-                continue;
-            }
-            return Err(TamperProblem::ChainBroken);
-        };
-        for line in body.split(|b| *b == b'\n') {
-            lines.push((line.to_vec(), sha256(line), may_start_late));
-        }
-    }
+    let current = log_lines(&dir.log_file(), false)?;
+    // a trust point in events.log means everything before it, events.log.1 included, was already warned about: it isn't read at all, so a broken rotated file is reported once and not at every login
+    let trusted_in_current =
+        trusted_from.is_some_and(|(_, hash)| current.iter().any(|(_, h, _)| *h == hash));
+    let lines = if trusted_in_current {
+        current
+    } else {
+        let mut lines = log_lines(&dir.rotated_log_file(), true)?;
+        lines.extend(current);
+        lines
+    };
 
     let resume_at = trusted_from
         .and_then(|(_, hash)| lines.iter().position(|(_, h, _)| *h == hash))
@@ -682,6 +679,24 @@ fn read_chain_from(
         });
     }
     Ok((entries, resume_at.is_some()))
+}
+
+// each line of one log file with its hash, and whether the file may start after seq 1. a missing or empty file has no lines
+fn log_lines(path: &Path, may_start_late: bool) -> Result<Vec<LogLine>, TamperProblem> {
+    let Some(bytes) = read_log(path)? else {
+        return Ok(Vec::new());
+    };
+    let Some(body) = bytes.strip_suffix(b"\n") else {
+        // empty is fine; anything else must end with a complete line
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(TamperProblem::ChainBroken);
+    };
+    Ok(body
+        .split(|b| *b == b'\n')
+        .map(|line| (line.to_vec(), sha256(line), may_start_late))
+        .collect())
 }
 
 fn read_log(path: &Path) -> Result<Option<Vec<u8>>, TamperProblem> {
@@ -1556,6 +1571,26 @@ mod tests {
         }
         sealed_history(&data, &alice);
         cut_front(&data);
+
+        let logger = Logger::open(&data, clock);
+        assert_eq!(
+            logger.begin_session(&alice, true),
+            LogCheck::Tampered(TamperProblem::ChainBroken)
+        );
+        logger.end_session();
+
+        let check = Logger::open(&data, clock).begin_session(&alice, true);
+
+        assert_eq!(check, clean(0));
+    }
+
+    // a rotated file that can't be read (here: no final newline) is warned about once too: once the trust point is in events.log, the rotated file before it isn't read again
+    #[test]
+    fn broken_rotated_file_is_warned_about_once() {
+        let (_dir, data) = data_dir();
+        let alice = session(&data, "alice");
+        sealed_history(&data, &alice);
+        fs::write(data.rotated_log_file(), br#"{"seq":1,"broken":true}"#).unwrap();
 
         let logger = Logger::open(&data, clock);
         assert_eq!(

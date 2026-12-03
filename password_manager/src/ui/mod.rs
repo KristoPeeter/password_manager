@@ -30,6 +30,7 @@ use crate::vault::validation;
 const UNLOCK_ATTEMPTS: usize = 3;
 const STORAGE_UNAVAILABLE: &str = "Could not access vault storage";
 const NO_CREDENTIALS: &str = "No credentials saved.";
+const LOGGING_UNAVAILABLE: &str = "Logging unavailable";
 const USERNAME_RULES: &str =
     "1–32 characters: a–z, 0–9, - and _, starting with a letter or a digit";
 
@@ -197,7 +198,7 @@ pub fn run() -> ExitCode {
     };
     let log = Logger::open(&data, now);
     if !log.is_available() {
-        eprintln!("Logging unavailable");
+        eprintln!("{LOGGING_UNAVAILABLE}");
     }
     log.log(None, Event::AppStart);
 
@@ -239,7 +240,7 @@ fn startup(data: &DataDir, log: &Logger, clipboard: Option<&SystemClipboard>) ->
             Step::Back => {}
             Step::Exit(code) => return code,
             Step::LoggedIn(logged_in) => {
-                let first = status_after_login(&logged_in.check);
+                let first = first_status(&logged_in.check, log.is_available());
                 let code = main_menu(&logged_in.session, log, clipboard, first);
                 // every way out of the menu ends the session properly
                 actions::logout(log, logged_in);
@@ -440,6 +441,17 @@ pub(crate) fn status_after_login(check: &LogCheck) -> Option<Status> {
         LogCheck::Tampered(_) => Status::Error(message),
         LogCheck::Clean { .. } => Status::Info(message),
     })
+}
+
+pub(crate) fn first_status(check: &LogCheck, logging_available: bool) -> Option<Status> {
+    if logging_available {
+        return status_after_login(check);
+    }
+    let message = match message_for_log_check(check) {
+        Some(message) => format!("{LOGGING_UNAVAILABLE}\n{message}"),
+        None => LOGGING_UNAVAILABLE.to_string(),
+    };
+    Some(Status::Error(message))
 }
 
 // what list shows before it waits
@@ -876,6 +888,27 @@ mod tests {
         assert_eq!(
             status_after_login(&LogCheck::Tampered(TamperProblem::ChainBroken)),
             error("Warning: the activity log was changed outside the app")
+        );
+    }
+
+    // without logging, the menu says so after the first clear, on its own or before the log check's message
+    #[test]
+    fn missing_logging_is_the_first_status_line() {
+        let clean = |n| LogCheck::Clean {
+            failed_attempts_since_last_session: n,
+        };
+        assert_eq!(first_status(&clean(0), true), None);
+        assert_eq!(first_status(&clean(2), true), status_after_login(&clean(2)));
+        assert_eq!(first_status(&clean(0), false), error("Logging unavailable"));
+        assert_eq!(
+            first_status(&clean(2), false),
+            error(
+                "Logging unavailable\n2 failed unlock attempts for this user since your last session"
+            )
+        );
+        assert_eq!(
+            first_status(&LogCheck::Tampered(TamperProblem::ChainBroken), false),
+            error("Logging unavailable\nWarning: the activity log was changed outside the app")
         );
     }
 
